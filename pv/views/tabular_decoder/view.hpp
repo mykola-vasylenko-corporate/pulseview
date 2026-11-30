@@ -84,6 +84,9 @@ public:
 	void set_signal_and_segment(data::DecodeSignal* signal, uint32_t current_segment);
 	void set_hide_hidden(bool hide_hidden);
 
+	/// Stops keeping the signal's annotations in memory, e.g. on destruction
+	void release_signal();
+
 	void update_annotations_without_hidden();
 	QModelIndex update_highlighted_rows(QModelIndex first, QModelIndex last,
 		int64_t sample_num);
@@ -93,7 +96,7 @@ private Q_SLOTS:
 
 private:
 	vector<QVariant> header_data_;
-	const deque<const Annotation*>* all_annotations_;
+	deque<const Annotation*> all_annotations_;
 	deque<const Annotation*> all_annotations_without_hidden_;
 	const deque<const Annotation*>* dataset_;
 	data::DecodeSignal* signal_;

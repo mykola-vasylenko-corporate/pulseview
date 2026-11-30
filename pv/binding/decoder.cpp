@@ -132,9 +132,12 @@ Glib::VariantBase Decoder::getter(const char *id)
 void Decoder::setter(const char *id, Glib::VariantBase value)
 {
 	assert(decoder_);
+	assert(decode_signal_);
+
+	// The on-demand decoder thread reads the options, so stop it first
+	decode_signal_->stop_redecode_thread();
 	decoder_->set_option(id, value.gobj());
 
-	assert(decode_signal_);
 	decode_signal_->begin_decode();
 }
 

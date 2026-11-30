@@ -29,7 +29,7 @@ namespace pv {
 namespace data {
 namespace decode {
 
-RowData::RowData(Row* row) :
+RowData::RowData(const Row* row) :
 	row_(row),
 	prev_ann_start_sample_(0)
 {

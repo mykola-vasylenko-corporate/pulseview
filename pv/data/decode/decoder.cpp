@@ -194,7 +194,7 @@ bool Decoder::have_required_channels() const
 	return true;
 }
 
-srd_decoder_inst* Decoder::create_decoder_inst(srd_session *session)
+srd_decoder_inst* Decoder::create_decoder_inst(srd_session *session, bool primary)
 {
 	GHashTable *const opt_hash = g_hash_table_new_full(g_str_hash,
 		g_str_equal, g_free, (GDestroyNotify)g_variant_unref);
@@ -206,14 +206,17 @@ srd_decoder_inst* Decoder::create_decoder_inst(srd_session *session)
 			option.first.c_str()), value);
 	}
 
-	if (decoder_inst_)
+	if (primary && decoder_inst_)
 		qDebug() << "WARNING: previous decoder instance" << decoder_inst_ << "exists";
 
-	decoder_inst_ = srd_inst_new(session, srd_decoder_->id, opt_hash);
+	srd_decoder_inst *const di = srd_inst_new(session, srd_decoder_->id, opt_hash);
 	g_hash_table_destroy(opt_hash);
 
-	if (!decoder_inst_)
+	if (!di)
 		return nullptr;
+
+	if (primary)
+		decoder_inst_ = di;
 
 	// Setup the channels
 	GArray *const init_pin_states = g_array_sized_new(false, true,
@@ -236,12 +239,12 @@ srd_decoder_inst* Decoder::create_decoder_inst(srd_session *session)
 		g_hash_table_insert(channels, ch->pdch_->id, gvar);
 	}
 
-	srd_inst_channel_set_all(decoder_inst_, channels);
+	srd_inst_channel_set_all(di, channels);
 
-	srd_inst_initial_pins_set_all(decoder_inst_, init_pin_states);
+	srd_inst_initial_pins_set_all(di, init_pin_states);
 	g_array_free(init_pin_states, true);
 
-	return decoder_inst_;
+	return di;
 }
 
 void Decoder::invalidate_decoder_inst()

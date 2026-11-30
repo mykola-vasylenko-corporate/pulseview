@@ -17,8 +17,12 @@
  * along with this program; if not, see <http://www.gnu.org/licenses/>.
  */
 
+// Python.h must precede any Qt header since Qt defines "slots"
+#include <Python.h>
+
 #include "config.h"
 
+#include <algorithm>
 #include <cstring>
 #include <forward_list>
 #include <limits>
@@ -41,6 +45,7 @@
 using std::dynamic_pointer_cast;
 using std::lock_guard;
 using std::make_shared;
+using std::max;
 using std::min;
 using std::out_of_range;
 using std::shared_ptr;
@@ -55,6 +60,155 @@ const double DecodeSignal::DecodeMargin = 1.0;
 const double DecodeSignal::DecodeThreshold = 0.2;
 const int64_t DecodeSignal::DecodeChunkLength = 256 * 1024;
 
+const uint64_t DecodeSignal::AnnotationBlockSize = 64 * 1024;
+const double DecodeSignal::ViewportLoadMargin = 0.5;
+const double DecodeSignal::ViewportKeepMargin = 1.5;
+const uint64_t DecodeSignal::MaxResidentAnnotations = 1000000;
+const size_t DecodeSignal::MaxBlocksPerLoadJob = 64;
+
+namespace {
+
+/*
+ * libsigrokdecode keeps a global list of sessions and their decoder instances
+ * which decoder threads traverse while holding the Python GIL (Decoder.put()).
+ * Since multiple srd sessions may run concurrently, this list must only be
+ * modified while holding the GIL.
+ */
+class SrdGilLock
+{
+public:
+	SrdGilLock() : state_(PyGILState_Ensure()) {}
+	~SrdGilLock() { PyGILState_Release(state_); }
+
+private:
+	PyGILState_STATE state_;
+};
+
+void destroy_srd_session(srd_session *session)
+{
+	// Joins the decoder threads, so it must be called without holding the GIL
+	srd_session_terminate_reset(session);
+
+	SrdGilLock gil;
+	srd_session_destroy(session);
+}
+
+uint64_t hash_mix(uint64_t h, uint64_t v)
+{
+	// splitmix64 finalizer applied to the combined value
+	uint64_t z = h ^ (v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+	z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+	return z ^ (z >> 31);
+}
+
+/**
+ * Hash identifying an annotation. Block checksums are the (order-independent)
+ * sum of these hashes, so that re-decoded blocks can be verified against the
+ * index created by the initial decode pass.
+ */
+uint64_t annotation_hash(const Row* row, const srd_proto_data *pdata)
+{
+	const srd_proto_data_annotation *const pda =
+		(const srd_proto_data_annotation*)pdata->data;
+
+	uint64_t h = hash_mix(0, pdata->start_sample);
+	h = hash_mix(h, pdata->end_sample);
+	h = hash_mix(h, (uint64_t)pda->ann_class);
+	h = hash_mix(h, (uint64_t)(uintptr_t)row);
+
+	// FNV-1a of the first (longest) annotation text
+	uint64_t text_hash = 0xcbf29ce484222325ULL;
+	if (pda->ann_text && pda->ann_text[0])
+		for (const char* c = pda->ann_text[0]; *c; c++)
+			text_hash = (text_hash ^ (uint8_t)*c) * 0x100000001b3ULL;
+
+	return hash_mix(h, text_hash);
+}
+
+} // namespace
+
+const Annotation* AnnotationBlockData::add(const Row* row, srd_proto_data *pdata)
+{
+	auto row_it = rows.find(row);
+	if (row_it == rows.end())
+		row_it = rows.emplace(row, RowData(row)).first;
+
+	RowData& row_data = row_it->second;
+
+	// Add the annotation to the row
+	const Annotation* ann = row_data.emplace_annotation(pdata);
+
+	// We insert the annotation into the block's annotation list in a way so that
+	// the annotation list is sorted by start sample and length. Otherwise, we'd
+	// have to sort the model, which is expensive
+	if (all_annotations.empty()) {
+		all_annotations.emplace_back(ann);
+	} else {
+		const uint64_t new_ann_len = (pdata->end_sample - pdata->start_sample);
+		bool ann_has_earlier_start = (pdata->start_sample < all_annotations.back()->start_sample());
+		bool ann_is_longer = (new_ann_len >
+			(all_annotations.back()->end_sample() - all_annotations.back()->start_sample()));
+
+		if (ann_has_earlier_start && ann_is_longer) {
+			bool ann_has_same_start;
+			auto it = all_annotations.end();
+
+			do {
+				it--;
+				ann_has_earlier_start = (pdata->start_sample < (*it)->start_sample());
+				ann_has_same_start = (pdata->start_sample == (*it)->start_sample());
+				ann_is_longer = (new_ann_len > (*it)->length());
+			} while ((ann_has_earlier_start || (ann_has_same_start && ann_is_longer)) && (it != all_annotations.begin()));
+
+			// Allow inserting at the front
+			if (it != all_annotations.begin())
+				it++;
+
+			all_annotations.emplace(it, ann);
+		} else
+			all_annotations.emplace_back(ann);
+	}
+
+	// When emplace_annotation() inserts instead of appends an annotation,
+	// the pointers in all_annotations that follow the inserted annotation and
+	// point to annotations for this row are off by one and must be updated
+	if (&(row_data.annotations().back()) != ann) {
+		// Search backwards until we find the annotation we just added
+		auto row_ann_it = row_data.annotations().end();
+		auto all_it = all_annotations.end();
+		do {
+			all_it--;
+			if ((*all_it)->row_data() == &row_data)
+				row_ann_it--;
+		} while (&(*row_ann_it) != ann);
+
+		// Update the annotation addresses for this row's annotations until the end
+		do {
+			if ((*all_it)->row_data() == &row_data) {
+				*all_it = &(*row_ann_it);
+				row_ann_it++;
+			}
+			all_it++;
+		} while (all_it != all_annotations.end());
+	}
+
+	count++;
+	checksum += annotation_hash(row, pdata);
+
+	return ann;
+}
+
+struct DecodeSignal::RedecodeContext
+{
+	DecodeSignal* signal;
+	uint32_t segment_id;
+	uint64_t sample_offset;
+	uint64_t ticket;
+	map<size_t, unique_ptr<AnnotationBlockData>> blocks;
+};
+
+
 
 DecodeSignal::DecodeSignal(pv::Session &session) :
 	SignalBase(nullptr, SignalBase::DecodeChannel),
@@ -62,10 +216,22 @@ DecodeSignal::DecodeSignal(pv::Session &session) :
 	srd_session_(nullptr),
 	logic_mux_data_invalid_(false),
 	stack_config_changed_(true),
-	current_segment_id_(0)
+	current_segment_id_(0),
+	redecode_interrupt_(false),
+	next_load_ticket_(0)
 {
 	connect(&session_, SIGNAL(capture_state_changed(int)),
 		this, SLOT(on_capture_state_changed(int)));
+
+	// The decode threads emit these, so the connections are always queued
+	connect(this, SIGNAL(new_annotations()),
+		this, SLOT(on_annotations_changed()), Qt::QueuedConnection);
+	connect(this, SIGNAL(decode_finished()),
+		this, SLOT(on_annotations_changed()), Qt::QueuedConnection);
+
+	residency_timer_.setSingleShot(true);
+	residency_timer_.setInterval(50);
+	connect(&residency_timer_, SIGNAL(timeout()), this, SLOT(on_residency_timer()));
 }
 
 DecodeSignal::~DecodeSignal()
@@ -95,6 +261,9 @@ const vector< shared_ptr<Decoder> >& DecodeSignal::decoder_stack() const
 void DecodeSignal::stack_decoder(const srd_decoder *decoder, bool restart_decode)
 {
 	assert(decoder);
+
+	// The re-decode thread uses the stack, so stop it before modifying it
+	stop_redecode_thread();
 
 	// Set name if this decoder is the first in the list or the name is unchanged
 	const srd_decoder* prev_dec = stack_.empty() ? nullptr : stack_.back()->get_srd_decoder();
@@ -134,6 +303,9 @@ void DecodeSignal::remove_decoder(int index)
 
 	shared_ptr<Decoder> dec = *iter;
 
+	// The re-decode thread uses the stack, so stop it before modifying it
+	stop_redecode_thread();
+
 	decoder_removed(dec.get());
 
 	// Delete the element
@@ -167,6 +339,8 @@ void DecodeSignal::reset_decode(bool shutting_down)
 {
 	resume_decode();  // Make sure the decode thread isn't blocked by pausing
 
+	stop_redecode_thread();
+
 	if (stack_config_changed_ || shutting_down)
 		stop_srd_session();
 	else
@@ -185,7 +359,12 @@ void DecodeSignal::reset_decode(bool shutting_down)
 	}
 
 	current_segment_id_ = 0;
-	segments_.clear();
+	{
+		lock_guard<mutex> lock(output_mutex_);
+		segments_.clear();
+		wanted_block_ranges_.clear();
+		full_segments_.clear();
+	}
 
 	for (const shared_ptr<decode::Decoder>& dec : stack_)
 		if (dec->has_logic_output())
@@ -294,6 +473,8 @@ const vector<decode::DecodeChannel> DecodeSignal::get_channels() const
 
 void DecodeSignal::auto_assign_signals(const shared_ptr<Decoder> dec)
 {
+	stop_redecode_thread();
+
 	bool new_assignment = false;
 
 	// Disconnect all input signal notifications so we don't have duplicate connections
@@ -366,6 +547,8 @@ void DecodeSignal::auto_assign_signals(const shared_ptr<Decoder> dec)
 
 void DecodeSignal::assign_signal(const uint16_t channel_id, shared_ptr<const SignalBase> signal)
 {
+	stop_redecode_thread();
+
 	// Disconnect all input signal notifications so we don't have duplicate connections
 	disconnect_input_notifiers();
 
@@ -449,6 +632,8 @@ void DecodeSignal::update_output_signals()
 
 void DecodeSignal::set_initial_pin_state(const uint16_t channel_id, const int init_state)
 {
+	stop_redecode_thread();
+
 	for (decode::DecodeChannel& ch : channels_)
 		if (ch.id == channel_id)
 			ch.initial_pin_state = init_state;
@@ -563,20 +748,15 @@ vector<const Row*> DecodeSignal::get_rows(bool visible_only) const
 
 uint64_t DecodeSignal::get_annotation_count(const Row* row, uint32_t segment_id) const
 {
+	lock_guard<mutex> lock(output_mutex_);
+
 	if (segment_id >= segments_.size())
 		return 0;
 
-	const DecodeSegment* segment = &(segments_.at(segment_id));
+	const DecodeSegment& segment = segments_[segment_id];
 
-	auto row_it = segment->annotation_rows.find(row);
-
-	const RowData* rd;
-	if (row_it == segment->annotation_rows.end())
-		return 0;
-	else
-		rd = &(row_it->second);
-
-	return rd->get_annotation_count();
+	auto it = segment.row_annotation_counts.find(row);
+	return (it == segment.row_annotation_counts.end()) ? 0 : it->second;
 }
 
 void DecodeSignal::get_annotation_subset(deque<const Annotation*> &dest,
@@ -588,17 +768,22 @@ void DecodeSignal::get_annotation_subset(deque<const Annotation*> &dest,
 	if (segment_id >= segments_.size())
 		return;
 
-	const DecodeSegment* segment = &(segments_.at(segment_id));
+	const DecodeSegment& segment = segments_[segment_id];
 
-	auto row_it = segment->annotation_rows.find(row);
+	// Use the interval index to find all blocks with annotations overlapping
+	// the range, including earlier blocks with annotations reaching into it
+	vector<size_t> block_ids;
+	segment.block_index.query(end_sample / AnnotationBlockSize, start_sample, block_ids);
 
-	const RowData* rd;
-	if (row_it == segment->annotation_rows.end())
-		return;
-	else
-		rd = &(row_it->second);
+	for (size_t block_id : block_ids) {
+		const AnnotationBlock& block = segment.blocks[block_id];
+		if (block.state != AnnotationBlock::Resident)
+			continue;
 
-	rd->get_annotation_subset(dest, start_sample, end_sample);
+		auto row_it = block.data->rows.find(row);
+		if (row_it != block.data->rows.end())
+			row_it->second.get_annotation_subset(dest, start_sample, end_sample);
+	}
 }
 
 void DecodeSignal::get_annotation_subset(deque<const Annotation*> &dest,
@@ -606,6 +791,141 @@ void DecodeSignal::get_annotation_subset(deque<const Annotation*> &dest,
 {
 	for (const Row* row : get_rows())
 		get_annotation_subset(dest, row, segment_id, start_sample, end_sample);
+}
+
+void DecodeSignal::get_annotation_summaries(vector<AnnotationSummary> &dest,
+	const Row* row, uint32_t segment_id, uint64_t start_sample,
+	uint64_t end_sample) const
+{
+	// Classes with ID >= 63 share the last bit
+	uint64_t visible_mask = 0;
+	for (const AnnotationClass* c : row->ann_classes())
+		if (c->visible())
+			visible_mask |= (1ULL << min<uint32_t>(c->id, 63));
+
+	lock_guard<mutex> lock(output_mutex_);
+
+	if (segment_id >= segments_.size())
+		return;
+
+	const DecodeSegment& segment = segments_[segment_id];
+
+	auto ord_it = segment.row_ordinals.find(row);
+	if (ord_it == segment.row_ordinals.end())
+		return;
+
+	vector<size_t> block_ids;
+	segment.block_index.query(end_sample / AnnotationBlockSize, start_sample, block_ids);
+
+	for (size_t block_id : block_ids) {
+		const AnnotationBlock& block = segment.blocks[block_id];
+		if ((block.state == AnnotationBlock::Resident) || block.row_summaries.empty())
+			continue;
+
+		const AnnotationRowSummary& rs = block.row_summaries[ord_it->second];
+		if ((rs.count == 0) || !(rs.class_mask & visible_mask))
+			continue;
+
+		if ((rs.max_end > start_sample) && (rs.min_start <= end_sample))
+			dest.push_back({rs.min_start, rs.max_end, rs.count, rs.first_class,
+				rs.class_uniform});
+	}
+}
+
+uint64_t DecodeSignal::get_resident_annotation_count(uint32_t segment_id) const
+{
+	lock_guard<mutex> lock(output_mutex_);
+
+	if (segment_id >= segments_.size())
+		return 0;
+
+	return segments_[segment_id].resident_annotation_count;
+}
+
+void DecodeSignal::set_viewport(const void* consumer, uint32_t segment_id,
+	uint64_t start_sample, uint64_t end_sample)
+{
+	{
+		lock_guard<mutex> lock(output_mutex_);
+
+		auto it = viewports_.find(consumer);
+		if ((it != viewports_.end()) && (!it->second.full) &&
+			(it->second.segment_id == segment_id) &&
+			(it->second.start_sample == start_sample) &&
+			(it->second.end_sample == end_sample))
+			return;
+
+		viewports_[consumer] = {segment_id, start_sample, end_sample, false};
+	}
+
+	update_residency();
+}
+
+void DecodeSignal::set_full_viewport(const void* consumer, uint32_t segment_id)
+{
+	{
+		lock_guard<mutex> lock(output_mutex_);
+
+		auto it = viewports_.find(consumer);
+		if ((it != viewports_.end()) && (it->second.full) &&
+			(it->second.segment_id == segment_id))
+			return;
+
+		viewports_[consumer] = {segment_id, 0, std::numeric_limits<uint64_t>::max(), true};
+	}
+
+	update_residency();
+}
+
+void DecodeSignal::remove_viewport(const void* consumer)
+{
+	{
+		lock_guard<mutex> lock(output_mutex_);
+		if (viewports_.erase(consumer) == 0)
+			return;
+	}
+
+	update_residency();
+}
+
+void DecodeSignal::load_annotations_blocking(uint32_t segment_id,
+	uint64_t start_sample, uint64_t end_sample)
+{
+	vector<LoadJob> jobs;
+
+	{
+		lock_guard<mutex> lock(output_mutex_);
+
+		if (segment_id >= segments_.size())
+			return;
+
+		DecodeSegment& segment = segments_[segment_id];
+		if (!segment.index_complete)
+			return;
+
+		vector<size_t> block_ids;
+		segment.block_index.query(end_sample / AnnotationBlockSize, start_sample, block_ids);
+
+		// Takes over blocks that are currently loaded by the worker thread
+		const uint64_t ticket = ++next_load_ticket_;
+
+		for (size_t block_id : block_ids) {
+			AnnotationBlock& block = segment.blocks[block_id];
+			if (block.state == AnnotationBlock::Resident)
+				continue;
+
+			block.state = AnnotationBlock::Loading;
+			block.load_ticket = ticket;
+
+			if (!jobs.empty() && (jobs.back().last_block + 1 == block_id))
+				jobs.back().last_block = block_id;
+			else
+				jobs.push_back({segment_id, block_id, block_id, ticket});
+		}
+	}
+
+	for (const LoadJob& job : jobs)
+		redecode_blocks(job, true);
 }
 
 uint32_t DecodeSignal::get_binary_data_chunk_count(uint32_t segment_id,
@@ -736,15 +1056,24 @@ const DecodeBinaryClass* DecodeSignal::get_binary_data_class(uint32_t segment_id
 	return nullptr;
 }
 
-const deque<const Annotation*>* DecodeSignal::get_all_annotations_by_segment(
-	uint32_t segment_id) const
+void DecodeSignal::get_all_annotations_by_segment(uint32_t segment_id,
+	deque<const Annotation*> &dest) const
 {
+	dest.clear();
+
+	lock_guard<mutex> lock(output_mutex_);
+
 	if (segment_id >= segments_.size())
-		return nullptr;
+		return;
 
-	const DecodeSegment *segment = &(segments_[segment_id]);
+	const DecodeSegment& segment = segments_[segment_id];
 
-	return &(segment->all_annotations);
+	// Blocks partition the annotations by start sample, so concatenating
+	// the sorted per-block lists results in a sorted list
+	for (size_t block_id : segment.resident_blocks) {
+		const deque<const Annotation*>& anns = segment.blocks[block_id].data->all_annotations;
+		dest.insert(dest.end(), anns.begin(), anns.end());
+	}
 }
 
 void DecodeSignal::save_settings(QSettings &settings) const
@@ -830,6 +1159,8 @@ void DecodeSignal::save_settings(QSettings &settings) const
 
 void DecodeSignal::restore_settings(QSettings &settings)
 {
+	stop_redecode_thread();
+
 	SignalBase::restore_settings(settings);
 
 	// Restore decoder stack
@@ -1017,6 +1348,8 @@ Decoder* DecodeSignal::get_decoder_by_instance(const srd_decoder *const srd_dec)
 
 void DecodeSignal::update_channel_list()
 {
+	stop_redecode_thread();
+
 	vector<decode::DecodeChannel> prev_channels = channels_;
 	channels_.clear();
 
@@ -1098,6 +1431,8 @@ void DecodeSignal::update_channel_list()
 
 void DecodeSignal::commit_decoder_channels()
 {
+	stop_redecode_thread();
+
 	// Submit channel list to every decoder, containing only the relevant channels
 	for (shared_ptr<Decoder> dec : stack_) {
 		vector<decode::DecodeChannel*> channel_list;
@@ -1395,8 +1730,14 @@ void DecodeSignal::decode_proc()
 				// the input data, which may result in more
 				// annotations being emitted
 				(void)srd_session_send_eof(srd_session_);
-				new_annotations();
 #endif
+				{
+					// The index of this segment is final now, so its
+					// annotations can be re-decoded on demand
+					lock_guard<mutex> lock(output_mutex_);
+					segments_.at(current_segment_id_).index_complete = true;
+				}
+				new_annotations();
 
 				if (current_segment_id_ < (logic_mux_data_->logic_segments().size() - 1)) {
 					// Process next segment
@@ -1471,26 +1812,36 @@ void DecodeSignal::start_srd_session()
 	// Update the samplerates for the output logic channels
 	update_output_signals();
 
-	// Create the session
-	srd_session_new(&srd_session_);
-	assert(srd_session_);
+	bool instances_created = true;
+	{
+		SrdGilLock gil;
 
-	// Create the decoders
-	srd_decoder_inst *prev_di = nullptr;
-	for (const shared_ptr<Decoder>& dec : stack_) {
-		srd_decoder_inst *const di = dec->create_decoder_inst(srd_session_);
+		// Create the session
+		srd_session_new(&srd_session_);
+		assert(srd_session_);
 
-		if (!di) {
-			set_error_message(tr("Failed to create decoder instance"));
-			srd_session_destroy(srd_session_);
-			srd_session_ = nullptr;
-			return;
+		// Create the decoders
+		srd_decoder_inst *prev_di = nullptr;
+		for (const shared_ptr<Decoder>& dec : stack_) {
+			srd_decoder_inst *const di = dec->create_decoder_inst(srd_session_);
+
+			if (!di) {
+				instances_created = false;
+				break;
+			}
+
+			if (prev_di)
+				srd_inst_stack(srd_session_, prev_di, di);
+
+			prev_di = di;
 		}
+	}
 
-		if (prev_di)
-			srd_inst_stack(srd_session_, prev_di, di);
-
-		prev_di = di;
+	if (!instances_created) {
+		set_error_message(tr("Failed to create decoder instance"));
+		destroy_srd_session(srd_session_);
+		srd_session_ = nullptr;
+		return;
 	}
 
 	// Start the session
@@ -1542,7 +1893,7 @@ void DecodeSignal::stop_srd_session()
 {
 	if (srd_session_) {
 		// Destroy the session
-		srd_session_destroy(srd_session_);
+		destroy_srd_session(srd_session_);
 		srd_session_ = nullptr;
 
 		// Mark the decoder instances as non-existant since they were deleted
@@ -1590,10 +1941,13 @@ void DecodeSignal::create_decode_segment()
 	// Create annotation segment
 	segments_.emplace_back();
 
-	// Add annotation classes
+	// Assign every row an ordinal for the per-block row summaries
+	uint32_t row_ordinal = 0;
 	for (const shared_ptr<Decoder>& dec : stack_)
-		for (Row* row : dec->get_rows())
-			segments_.back().annotation_rows.emplace(row, RowData(row));
+		for (Row* row : dec->get_rows()) {
+			segments_.back().row_ordinals.emplace(row, row_ordinal++);
+			segments_.back().row_annotation_counts.emplace(row, 0);
+		}
 
 	// Prepare our binary output classes
 	for (const shared_ptr<Decoder>& dec : stack_) {
@@ -1603,6 +1957,54 @@ void DecodeSignal::create_decode_segment()
 			segments_.back().binary_classes.push_back(
 				{dec.get(), dec->get_binary_class(i), deque<DecodeBinaryDataChunk>()});
 	}
+}
+
+const Row* DecodeSignal::get_row_for_annotation(const srd_proto_data *pdata)
+{
+	// Get the decoder and the annotation data
+	assert(pdata->pdo);
+	assert(pdata->pdo->di);
+	const srd_decoder *const srd_dec = pdata->pdo->di->decoder;
+	assert(srd_dec);
+
+	const srd_proto_data_annotation *const pda = (const srd_proto_data_annotation*)pdata->data;
+	assert(pda);
+
+	// Find the row
+	Decoder* dec = get_decoder_by_instance(srd_dec);
+	if (!dec)
+		return nullptr;
+
+	AnnotationClass* ann_class = dec->get_ann_class_by_id(pda->ann_class);
+	if (!ann_class) {
+		qWarning() << "Decoder" << display_name() << "wanted to add annotation" <<
+			"with class ID" << pda->ann_class << "but there are only" <<
+			dec->ann_classes().size() << "known classes";
+		return nullptr;
+	}
+
+	const Row* row = ann_class->row;
+
+	if (!row)
+		row = dec->get_row_by_id(0);
+
+	return row;
+}
+
+bool DecodeSignal::block_wanted_for_storage(uint32_t segment_id, size_t block) const
+{
+	if (full_segments_.count(segment_id))
+		return true;
+
+	if (segments_[segment_id].resident_annotation_count >= MaxResidentAnnotations)
+		return false;
+
+	for (const LoadJob& range : wanted_block_ranges_)
+		if ((range.segment_id == segment_id) &&
+			(block >= range.first_block) && (block <= range.last_block))
+			return true;
+
+	return false;
 }
 
 void DecodeSignal::annotation_callback(srd_proto_data *pdata, void *decode_signal)
@@ -1621,93 +2023,81 @@ void DecodeSignal::annotation_callback(srd_proto_data *pdata, void *decode_signa
 
 	lock_guard<mutex> lock(ds->output_mutex_);
 
-	// Get the decoder and the annotation data
-	assert(pdata->pdo);
-	assert(pdata->pdo->di);
-	const srd_decoder *const srd_dec = pdata->pdo->di->decoder;
-	assert(srd_dec);
+	const Row* row = ds->get_row_for_annotation(pdata);
+	if (!row)
+		return;
 
 	const srd_proto_data_annotation *const pda = (const srd_proto_data_annotation*)pdata->data;
-	assert(pda);
+	const uint32_t segment_id = ds->current_segment_id_;
+	DecodeSegment& segment = ds->segments_[segment_id];
 
-	// Find the row
-	Decoder* dec = ds->get_decoder_by_instance(srd_dec);
-	assert(dec);
+	const size_t block_id = pdata->start_sample / AnnotationBlockSize;
+	if (segment.blocks.size() <= block_id)
+		segment.blocks.resize(block_id + 1);
 
-	AnnotationClass* ann_class = dec->get_ann_class_by_id(pda->ann_class);
-	if (!ann_class) {
-		qWarning() << "Decoder" << ds->display_name() << "wanted to add annotation" <<
-			"with class ID" << pda->ann_class << "but there are only" <<
-			dec->ann_classes().size() << "known classes";
-		return;
-	}
+	AnnotationBlock& block = segment.blocks[block_id];
 
-	const Row* row = ann_class->row;
+	// Update the persistent index, which is kept even if the annotation
+	// itself isn't stored
+	block.count++;
+	block.checksum += annotation_hash(row, pdata);
+	segment.annotation_count++;
+	segment.row_annotation_counts[row]++;
+	segment.block_index.extend(block_id, pdata->end_sample);
 
-	if (!row)
-		row = dec->get_row_by_id(0);
+	if (block.row_summaries.empty())
+		block.row_summaries.resize(segment.row_ordinals.size());
 
-	RowData& row_data = ds->segments_[ds->current_segment_id_].annotation_rows.at(row);
-
-	// Add the annotation to the row
-	const Annotation* ann = row_data.emplace_annotation(pdata);
-
-	// We insert the annotation into the global annotation list in a way so that
-	// the annotation list is sorted by start sample and length. Otherwise, we'd
-	// have to sort the model, which is expensive
-	deque<const Annotation*>& all_annotations =
-		ds->segments_[ds->current_segment_id_].all_annotations;
-
-	if (all_annotations.empty()) {
-		all_annotations.emplace_back(ann);
+	AnnotationRowSummary& rs = block.row_summaries.at(segment.row_ordinals.at(row));
+	if (rs.count == 0) {
+		rs.min_start = pdata->start_sample;
+		rs.max_end = pdata->end_sample;
+		rs.first_class = pda->ann_class;
 	} else {
-		const uint64_t new_ann_len = (pdata->end_sample - pdata->start_sample);
-		bool ann_has_earlier_start = (pdata->start_sample < all_annotations.back()->start_sample());
-		bool ann_is_longer = (new_ann_len >
-			(all_annotations.back()->end_sample() - all_annotations.back()->start_sample()));
+		rs.min_start = min(rs.min_start, pdata->start_sample);
+		rs.max_end = max(rs.max_end, pdata->end_sample);
+		if ((uint32_t)pda->ann_class != rs.first_class)
+			rs.class_uniform = false;
+	}
+	rs.class_mask |= (1ULL << min<uint32_t>(pda->ann_class, 63));
+	rs.count++;
 
-		if (ann_has_earlier_start && ann_is_longer) {
-			bool ann_has_same_start;
-			auto it = all_annotations.end();
-
-			do {
-				it--;
-				ann_has_earlier_start = (pdata->start_sample < (*it)->start_sample());
-				ann_has_same_start = (pdata->start_sample == (*it)->start_sample());
-				ann_is_longer = (new_ann_len > (*it)->length());
-			} while ((ann_has_earlier_start || (ann_has_same_start && ann_is_longer)) && (it != all_annotations.begin()));
-
-			// Allow inserting at the front
-			if (it != all_annotations.begin())
-				it++;
-
-			all_annotations.emplace(it, ann);
+	// Store the annotation only if the block is near a viewport. This is
+	// decided once per block so that a block's data is always complete
+	if (block.state == AnnotationBlock::Untouched) {
+		if (ds->block_wanted_for_storage(segment_id, block_id)) {
+			block.state = AnnotationBlock::Resident;
+			block.data.reset(new AnnotationBlockData());
+			segment.resident_blocks.insert(block_id);
 		} else
-			all_annotations.emplace_back(ann);
+			block.state = AnnotationBlock::Released;
 	}
 
-	// When emplace_annotation() inserts instead of appends an annotation,
-	// the pointers in all_annotations that follow the inserted annotation and
-	// point to annotations for this row are off by one and must be updated
-	if (&(row_data.annotations().back()) != ann) {
-		// Search backwards until we find the annotation we just added
-		auto row_it = row_data.annotations().end();
-		auto all_it = all_annotations.end();
-		do {
-			all_it--;
-			if ((*all_it)->row_data() == &row_data)
-				row_it--;
-		} while (&(*row_it) != ann);
-
-		// Update the annotation addresses for this row's annotations until the end
-		do {
-			if ((*all_it)->row_data() == &row_data) {
-				*all_it = &(*row_it);
-				row_it++;
-			}
-			all_it++;
-		} while (all_it != all_annotations.end());
+	if (block.state == AnnotationBlock::Resident) {
+		block.data->add(row, pdata);
+		segment.resident_annotation_count++;
 	}
+}
+
+void DecodeSignal::redecode_annotation_callback(srd_proto_data *pdata, void *context)
+{
+	assert(pdata);
+	assert(context);
+
+	RedecodeContext *const ctx = (RedecodeContext*)context;
+
+	// The re-decode session starts at sample 0, so translate to absolute sample numbers
+	srd_proto_data abs_pdata = *pdata;
+	abs_pdata.start_sample += ctx->sample_offset;
+	abs_pdata.end_sample += ctx->sample_offset;
+
+	auto it = ctx->blocks.find(abs_pdata.start_sample / AnnotationBlockSize);
+	if (it == ctx->blocks.end())
+		return;
+
+	const Row* row = ctx->signal->get_row_for_annotation(&abs_pdata);
+	if (row)
+		it->second->add(row, &abs_pdata);
 }
 
 void DecodeSignal::binary_callback(srd_proto_data *pdata, void *decode_signal)
@@ -1830,6 +2220,421 @@ void DecodeSignal::logic_output_callback(srd_proto_data *pdata, void *decode_sig
 			<< QString::fromUtf8(decc->name) << "from" << pdata->start_sample << "to" << pdata->end_sample;
 }
 
+void DecodeSignal::update_residency()
+{
+	const uint64_t B = AnnotationBlockSize;
+
+	// Released annotations are destroyed after unlocking to keep the lock short
+	vector< unique_ptr<AnnotationBlockData> > released;
+	vector<LoadJob> jobs;
+
+	{
+		lock_guard<mutex> lock(output_mutex_);
+
+		const uint64_t ticket = ++next_load_ticket_;
+
+		wanted_block_ranges_.clear();
+		full_segments_.clear();
+
+		for (uint32_t segment_id = 0; segment_id < segments_.size(); segment_id++) {
+			DecodeSegment& segment = segments_[segment_id];
+
+			bool full = false;
+			vector<size_t> load, keep;
+
+			for (const auto& entry : viewports_) {
+				const DecodeViewport& vp = entry.second;
+				if (vp.segment_id != segment_id)
+					continue;
+
+				if (vp.full) {
+					full = true;
+					continue;
+				}
+
+				const uint64_t width = max<uint64_t>(vp.end_sample - min(vp.start_sample, vp.end_sample), 1);
+				const uint64_t load_margin = (uint64_t)(width * ViewportLoadMargin);
+				const uint64_t keep_margin = (uint64_t)(width * ViewportKeepMargin);
+				const uint64_t max_sample = std::numeric_limits<uint64_t>::max();
+
+				const uint64_t load_lo = vp.start_sample - min(vp.start_sample, load_margin);
+				const uint64_t load_hi = (vp.end_sample > max_sample - load_margin) ?
+					max_sample : vp.end_sample + load_margin;
+				const uint64_t keep_lo = vp.start_sample - min(vp.start_sample, keep_margin);
+				const uint64_t keep_hi = (vp.end_sample > max_sample - keep_margin) ?
+					max_sample : vp.end_sample + keep_margin;
+
+				vector<size_t> candidates;
+				segment.block_index.query(load_hi / B, load_lo, candidates);
+
+				uint64_t ann_count = 0;
+				for (size_t block_id : candidates)
+					ann_count += segment.blocks[block_id].count;
+
+				// Too many annotations to be useful individually: the
+				// viewport is rendered from the block summaries instead
+				if (ann_count > MaxResidentAnnotations)
+					continue;
+
+				wanted_block_ranges_.push_back({segment_id, load_lo / B, load_hi / B, 0});
+				load.insert(load.end(), candidates.begin(), candidates.end());
+
+				segment.block_index.query(keep_hi / B, keep_lo, keep);
+			}
+
+			if (full) {
+				full_segments_.insert(segment_id);
+				load.clear();
+				for (size_t block_id = 0; block_id < segment.blocks.size(); block_id++)
+					if (segment.blocks[block_id].count > 0)
+						load.push_back(block_id);
+			}
+
+			std::sort(keep.begin(), keep.end());
+			std::sort(load.begin(), load.end());
+			load.erase(std::unique(load.begin(), load.end()), load.end());
+
+			// Release blocks that are no longer near any viewport
+			for (auto it = segment.resident_blocks.begin(); it != segment.resident_blocks.end();) {
+				if (full || std::binary_search(keep.begin(), keep.end(), *it)) {
+					it++;
+					continue;
+				}
+
+				AnnotationBlock& block = segment.blocks[*it];
+				segment.resident_annotation_count -= block.data->count;
+				released.push_back(std::move(block.data));
+				block.state = AnnotationBlock::Released;
+				it = segment.resident_blocks.erase(it);
+			}
+
+			// Cancel pending loads that aren't wanted anymore
+			for (size_t block_id = 0; block_id < segment.blocks.size(); block_id++) {
+				AnnotationBlock& block = segment.blocks[block_id];
+				if ((block.state == AnnotationBlock::Loading) && !full &&
+					!std::binary_search(load.begin(), load.end(), block_id))
+					block.state = AnnotationBlock::Released;
+			}
+
+			// While the indexing pass is still running, the block contents
+			// aren't final yet, so we can only load them afterwards
+			if (!segment.index_complete)
+				continue;
+
+			for (size_t block_id : load) {
+				AnnotationBlock& block = segment.blocks[block_id];
+				if (block.state != AnnotationBlock::Released)
+					continue;
+
+				block.state = AnnotationBlock::Loading;
+				block.load_ticket = ticket;
+
+				if (!jobs.empty() && (jobs.back().segment_id == segment_id) &&
+					(jobs.back().last_block + 1 == block_id) &&
+					(block_id - jobs.back().first_block < MaxBlocksPerLoadJob))
+					jobs.back().last_block = block_id;
+				else
+					jobs.push_back({segment_id, block_id, block_id, ticket});
+			}
+		}
+	}
+
+	released.clear();
+
+	if (!jobs.empty())
+		enqueue_load_jobs(jobs);
+}
+
+void DecodeSignal::enqueue_load_jobs(const vector<LoadJob> &jobs)
+{
+	start_redecode_thread();
+
+	{
+		lock_guard<mutex> lock(redecode_mutex_);
+		redecode_queue_.insert(redecode_queue_.end(), jobs.begin(), jobs.end());
+	}
+
+	redecode_cond_.notify_one();
+}
+
+void DecodeSignal::start_redecode_thread()
+{
+	if (redecode_thread_.joinable())
+		return;
+
+	redecode_interrupt_ = false;
+	redecode_thread_ = std::thread(&DecodeSignal::redecode_proc, this);
+}
+
+void DecodeSignal::stop_redecode_thread()
+{
+	if (!redecode_thread_.joinable())
+		return;
+
+	{
+		lock_guard<mutex> lock(redecode_mutex_);
+		redecode_interrupt_ = true;
+		redecode_queue_.clear();
+	}
+
+	redecode_cond_.notify_one();
+	redecode_thread_.join();
+}
+
+void DecodeSignal::redecode_proc()
+{
+	while (true) {
+		LoadJob job;
+
+		{
+			unique_lock<mutex> lock(redecode_mutex_);
+			redecode_cond_.wait(lock,
+				[this] { return redecode_interrupt_ || !redecode_queue_.empty(); });
+
+			if (redecode_interrupt_)
+				return;
+
+			job = redecode_queue_.front();
+			redecode_queue_.pop_front();
+		}
+
+		redecode_blocks(job, false);
+	}
+}
+
+bool DecodeSignal::redecode_blocks(const LoadJob &job, bool blocking)
+{
+	const uint64_t B = AnnotationBlockSize;
+
+	vector<size_t> pending;
+	uint64_t preroll;
+
+	{
+		lock_guard<mutex> lock(output_mutex_);
+
+		if (job.segment_id >= segments_.size())
+			return false;
+
+		DecodeSegment& segment = segments_[job.segment_id];
+		for (size_t block_id = job.first_block;
+			(block_id <= job.last_block) && (block_id < segment.blocks.size()); block_id++)
+			if (segment.blocks[block_id].is_loading(job.ticket))
+				pending.push_back(block_id);
+
+		preroll = max(B, segment.learned_preroll);
+	}
+
+	if (pending.empty())
+		return true;
+
+	const shared_ptr<Logic> mux_data = logic_mux_data_;
+	if (!mux_data || (job.segment_id >= mux_data->logic_segments().size()))
+		return false;
+
+	const shared_ptr<const LogicSegment> input_segment =
+		mux_data->logic_segments().at(job.segment_id);
+	const uint64_t sample_count = input_segment->get_sample_count();
+	const bool input_complete = input_segment->is_complete();
+
+	uint64_t postroll = B;
+
+	while (!pending.empty()) {
+		const uint64_t first_sample = pending.front() * B;
+		const uint64_t start_sample = (first_sample > preroll) ? first_sample - preroll : 0;
+		const uint64_t end_sample = min(sample_count, (pending.back() + 1) * B + postroll);
+		const bool reached_end = (end_sample == sample_count);
+
+		// Decoders keep state, so a block can't be decoded in isolation. We
+		// decode with a preroll and postroll and verify the result against the
+		// index. If it doesn't match, the pre/postroll is increased. Starting
+		// at sample 0 and stopping at the end reproduces the indexing pass.
+		RedecodeContext ctx;
+		ctx.signal = this;
+		ctx.segment_id = job.segment_id;
+		ctx.sample_offset = start_sample;
+		ctx.ticket = job.ticket;
+		for (size_t block_id : pending)
+			ctx.blocks[block_id].reset(new AnnotationBlockData());
+
+		if (!run_redecode_session(ctx, start_sample, end_sample,
+			reached_end && input_complete, blocking ? nullptr : &redecode_interrupt_)) {
+
+			// Allow loading the blocks again later on
+			lock_guard<mutex> lock(output_mutex_);
+			if (job.segment_id < segments_.size())
+				for (size_t block_id : pending) {
+					AnnotationBlock& block = segments_[job.segment_id].blocks[block_id];
+					if (block.is_loading(job.ticket))
+						block.state = AnnotationBlock::Released;
+				}
+			return false;
+		}
+
+		const bool final_attempt = (start_sample == 0) && reached_end;
+		vector<size_t> failed;
+		bool published = false;
+
+		{
+			lock_guard<mutex> lock(output_mutex_);
+
+			if (job.segment_id >= segments_.size())
+				return false;
+
+			DecodeSegment& segment = segments_[job.segment_id];
+
+			for (size_t block_id : pending) {
+				AnnotationBlock& block = segment.blocks[block_id];
+				if (!block.is_loading(job.ticket))
+					continue;  // Not wanted anymore or taken over by another job
+
+				unique_ptr<AnnotationBlockData>& data = ctx.blocks[block_id];
+				const bool match = (data->count == block.count) &&
+					(data->checksum == block.checksum);
+
+				if (!match && !final_attempt) {
+					failed.push_back(block_id);
+					continue;
+				}
+
+				if (!match)
+					qWarning().nospace() << name() << ": Re-decoded annotations of block " <<
+						block_id << " don't match the initial decode (" << data->count <<
+						" vs. " << block.count << " annotations)";
+
+				segment.resident_annotation_count += data->count;
+				block.data = std::move(data);
+				block.state = AnnotationBlock::Resident;
+				segment.resident_blocks.insert(block_id);
+				published = true;
+			}
+
+			if (failed.empty())
+				segment.learned_preroll = max(segment.learned_preroll, preroll);
+		}
+
+		if (published)
+			new_annotations();
+
+		pending = failed;
+
+		if (start_sample > 0)
+			preroll *= 2;
+		if (!reached_end)
+			postroll *= 2;
+	}
+
+	return true;
+}
+
+bool DecodeSignal::run_redecode_session(RedecodeContext &ctx,
+	uint64_t start_sample, uint64_t end_sample, bool send_eof,
+	const atomic<bool> *interrupt)
+{
+	const shared_ptr<Logic> mux_data = logic_mux_data_;
+	if (!mux_data || (ctx.segment_id >= mux_data->logic_segments().size()))
+		return false;
+
+	const shared_ptr<const LogicSegment> input_segment =
+		mux_data->logic_segments().at(ctx.segment_id);
+
+	uint64_t samplerate;
+	{
+		lock_guard<mutex> lock(output_mutex_);
+		if (ctx.segment_id >= segments_.size())
+			return false;
+		samplerate = segments_[ctx.segment_id].samplerate;
+	}
+
+	srd_session *session = nullptr;
+	bool instances_created = true;
+	{
+		SrdGilLock gil;
+
+		if ((srd_session_new(&session) != SRD_OK) || !session)
+			return false;
+
+		srd_decoder_inst *prev_di = nullptr;
+		for (const shared_ptr<Decoder>& dec : stack_) {
+			srd_decoder_inst *const di = dec->create_decoder_inst(session, false);
+
+			if (!di) {
+				instances_created = false;
+				break;
+			}
+
+			if (prev_di)
+				srd_inst_stack(session, prev_di, di);
+
+			prev_di = di;
+		}
+	}
+
+	if (!instances_created) {
+		destroy_srd_session(session);
+		return false;
+	}
+
+	if (samplerate)
+		srd_session_metadata_set(session, SRD_CONF_SAMPLERATE,
+			g_variant_new_uint64(samplerate));
+
+	srd_pd_output_callback_add(session, SRD_OUTPUT_ANN,
+		DecodeSignal::redecode_annotation_callback, &ctx);
+
+	if (srd_session_start(session) != SRD_OK) {
+		destroy_srd_session(session);
+		return false;
+	}
+
+	const int64_t unit_size = input_segment->unit_size();
+	const int64_t chunk_sample_count = DecodeChunkLength / unit_size;
+	vector<uint8_t> chunk;
+	bool success = true;
+
+	for (uint64_t i = start_sample; i < end_sample; i += chunk_sample_count) {
+		if (interrupt && *interrupt) {
+			success = false;
+			break;
+		}
+
+		// Abort if none of the blocks is wanted anymore
+		bool still_wanted = false;
+		{
+			lock_guard<mutex> lock(output_mutex_);
+			if (ctx.segment_id < segments_.size())
+				for (const auto& entry : ctx.blocks)
+					if (segments_[ctx.segment_id].blocks[entry.first].is_loading(ctx.ticket))
+						still_wanted = true;
+		}
+		if (!still_wanted) {
+			success = false;
+			break;
+		}
+
+		const uint64_t chunk_end = min(i + chunk_sample_count, end_sample);
+		chunk.resize((chunk_end - i) * unit_size);
+		input_segment->get_samples(i, chunk_end, chunk.data());
+
+		// The session's sample numbers start at 0, see redecode_annotation_callback()
+		if (srd_session_send(session, i - start_sample, chunk_end - start_sample,
+			chunk.data(), chunk.size(), unit_size) != SRD_OK) {
+			success = false;
+			break;
+		}
+	}
+
+#if defined HAVE_SRD_SESSION_SEND_EOF && HAVE_SRD_SESSION_SEND_EOF
+	if (success && send_eof)
+		(void)srd_session_send_eof(session);
+#else
+	(void)send_eof;
+#endif
+
+	destroy_srd_session(session);
+
+	return success;
+}
+
 void DecodeSignal::on_capture_state_changed(int state)
 {
 	// If a new acquisition was started, we need to start decoding from scratch
@@ -1873,6 +2678,17 @@ void DecodeSignal::on_input_segment_completed()
 void DecodeSignal::on_annotation_visibility_changed()
 {
 	annotation_visibility_changed();
+}
+
+void DecodeSignal::on_annotations_changed()
+{
+	if (!residency_timer_.isActive())
+		residency_timer_.start();
+}
+
+void DecodeSignal::on_residency_timer()
+{
+	update_residency();
 }
 
 } // namespace data

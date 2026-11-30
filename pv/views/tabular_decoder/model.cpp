@@ -41,7 +41,6 @@ namespace tabular_decoder {
 
 AnnotationCollectionModel::AnnotationCollectionModel(QObject* parent) :
 	QAbstractTableModel(parent),
-	all_annotations_(nullptr),
 	dataset_(nullptr),
 	signal_(nullptr),
 	first_hidden_column_(0),
@@ -219,7 +218,11 @@ void AnnotationCollectionModel::set_signal_and_segment(data::DecodeSignal* signa
 	layoutAboutToBeChanged();
 
 	if (!signal) {
-		all_annotations_ = nullptr;
+		if (signal_)
+			signal_->remove_viewport(this);
+
+		all_annotations_.clear();
+		all_annotations_without_hidden_.clear();
 		dataset_ = nullptr;
 		signal_ = nullptr;
 
@@ -232,8 +235,16 @@ void AnnotationCollectionModel::set_signal_and_segment(data::DecodeSignal* signa
 		for (const shared_ptr<Decoder>& dec : signal_->decoder_stack())
 			disconnect(dec.get(), nullptr, this, SLOT(on_annotation_visibility_changed()));
 
-	all_annotations_ = signal->get_all_annotations_by_segment(current_segment);
+	// Note: the snapshot must be replaced before the previous signal or
+	// segment is released as that frees the annotations it points to
+	signal->get_all_annotations_by_segment(current_segment, all_annotations_);
+
+	if (signal_ && (signal_ != signal))
+		signal_->remove_viewport(this);
 	signal_ = signal;
+
+	// This list shows all annotations, so keep all of them in memory
+	signal_->set_full_viewport(this, current_segment);
 
 	for (const shared_ptr<Decoder>& dec : signal_->decoder_stack())
 		connect(dec.get(), SIGNAL(annotation_visibility_changed()),
@@ -243,7 +254,7 @@ void AnnotationCollectionModel::set_signal_and_segment(data::DecodeSignal* signa
 		update_annotations_without_hidden();
 		dataset_ = &all_annotations_without_hidden_;
 	} else
-		dataset_ = all_annotations_;
+		dataset_ = &all_annotations_;
 
 	if (!dataset_ || dataset_->empty()) {
 		prev_segment_ = current_segment;
@@ -268,6 +279,12 @@ void AnnotationCollectionModel::set_signal_and_segment(data::DecodeSignal* signa
 	prev_last_row_ = new_row_count;
 }
 
+void AnnotationCollectionModel::release_signal()
+{
+	if (signal_)
+		signal_->remove_viewport(this);
+}
+
 void AnnotationCollectionModel::set_hide_hidden(bool hide_hidden)
 {
 	layoutAboutToBeChanged();
@@ -278,7 +295,7 @@ void AnnotationCollectionModel::set_hide_hidden(bool hide_hidden)
 		dataset_ = &all_annotations_without_hidden_;
 		update_annotations_without_hidden();
 	} else {
-		dataset_ = all_annotations_;
+		dataset_ = &all_annotations_;
 		all_annotations_without_hidden_.clear();  // To conserve memory
 	}
 
@@ -294,12 +311,12 @@ void AnnotationCollectionModel::update_annotations_without_hidden()
 {
 	uint64_t count = 0;
 
-	if (!all_annotations_ || all_annotations_->empty()) {
+	if (all_annotations_.empty()) {
 		all_annotations_without_hidden_.clear();
 		return;
 	}
 
-	for (const Annotation* ann : *all_annotations_) {
+	for (const Annotation* ann : all_annotations_) {
 		if (!ann->visible())
 			continue;
 

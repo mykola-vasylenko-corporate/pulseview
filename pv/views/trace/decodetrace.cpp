@@ -229,6 +229,8 @@ DecodeTrace::~DecodeTrace()
 {
 	GlobalSettings::remove_change_handler(this);
 
+	decode_signal_->remove_viewport(this);
+
 	for (DecodeTraceRow& r : rows_) {
 		for (QCheckBox* cb : r.selectors)
 			delete cb;
@@ -294,6 +296,11 @@ void DecodeTrace::paint_mid(QPainter &p, ViewItemPaintParams &pp)
 
 	pair<uint64_t, uint64_t> sample_range = get_view_sample_range(pp.left(), pp.right());
 
+	// Let the decode signal know what we display so that it decodes the
+	// annotations there on demand and releases annotations far outside of it
+	decode_signal_->set_viewport(this, current_segment_,
+		sample_range.first, sample_range.second);
+
 	// Just because the view says we see a certain sample range it
 	// doesn't mean we have this many decoded samples, too, so crop
 	// the range to what has been decoded already
@@ -320,7 +327,12 @@ void DecodeTrace::paint_mid(QPainter &p, ViewItemPaintParams &pp)
 		// Show row if there are visible annotations, when user wants to see
 		// all rows that have annotations somewhere and this one is one of them
 		// or when the row has at least one hidden annotation class
-		r.currently_visible = !annotations.empty();
+		// Annotations that aren't in memory (yet) are drawn from summaries
+		vector<data::AnnotationSummary> summaries;
+		decode_signal_->get_annotation_summaries(summaries, r.decode_row,
+			current_segment_, sample_range.first, sample_range.second);
+
+		r.currently_visible = !annotations.empty() || !summaries.empty();
 		if (!r.currently_visible) {
 			size_t ann_count = decode_signal_->get_annotation_count(r.decode_row, current_segment_);
 			r.currently_visible = ((always_show_all_rows_ || r.has_hidden_classes) &&
@@ -328,6 +340,7 @@ void DecodeTrace::paint_mid(QPainter &p, ViewItemPaintParams &pp)
 		}
 
 		if (r.currently_visible) {
+			draw_annotation_summaries(summaries, p, y, r);
 			draw_annotations(annotations, p, pp, y, r);
 			y += r.height;
 			visible_rows++;
@@ -821,6 +834,20 @@ void DecodeTrace::draw_annotation(const Annotation* a, QPainter &p,
 		draw_range(a, p, start, end, y, pp, row.title_width);
 }
 
+void DecodeTrace::draw_annotation_summaries(
+	const vector<data::AnnotationSummary>& summaries, QPainter &p, int y,
+	const DecodeTraceRow& row) const
+{
+	double samples_per_pixel, pixels_offset;
+	tie(pixels_offset, samples_per_pixel) = get_pixels_offset_samples_per_pixel();
+
+	for (const data::AnnotationSummary& s : summaries) {
+		const qreal start = s.start_sample / samples_per_pixel - pixels_offset;
+		const qreal end = s.end_sample / samples_per_pixel - pixels_offset;
+		draw_annotation_block(start, end, s.ann_class_id, s.class_uniform, p, y, row);
+	}
+}
+
 void DecodeTrace::draw_annotation_block(qreal start, qreal end,
 	uint32_t ann_class, bool use_ann_format, QPainter &p, int y,
 	const DecodeTraceRow& row) const
@@ -1183,17 +1210,19 @@ QComboBox* DecodeTrace::create_channel_selector_init_state(QWidget *parent,
 	return selector;
 }
 
-void DecodeTrace::export_annotations(deque<const Annotation*>& annotations) const
+QString DecodeTrace::get_export_file_name() const
 {
 	GlobalSettings settings;
 	const QString dir = settings.value("MainWindow/SaveDirectory").toString();
 
-	const QString file_name = QFileDialog::getSaveFileName(
+	return QFileDialog::getSaveFileName(
 		owner_->view(), tr("Export annotations"), dir, tr("Text Files (*.txt);;All Files (*)"));
+}
 
-	if (file_name.isEmpty())
-		return;
-
+void DecodeTrace::export_annotations(const QString& file_name,
+	deque<const Annotation*>& annotations) const
+{
+	GlobalSettings settings;
 	QString format = settings.value(GlobalSettings::Key_Dec_ExportFormat).toString();
 	const QString quote = format.contains("%q") ? "\"" : "";
 	format = format.remove("%q");
@@ -1781,26 +1810,50 @@ void DecodeTrace::on_export_row_from_here()
 	if (!selected_row_)
 		return;
 
+	if (decode_signal_->get_annotation_count(selected_row_, current_segment_) == 0)
+		return;
+
+	// Ask for the file name first: annotations may be released while the
+	// dialog runs its event loop, so they must be collected afterwards
+	const QString file_name = get_export_file_name();
+	if (file_name.isEmpty())
+		return;
+
+	decode_signal_->load_annotations_blocking(current_segment_,
+		selected_sample_range_.first, selected_sample_range_.second);
+
 	deque<const Annotation*> annotations;
 
 	decode_signal_->get_annotation_subset(annotations, selected_row_,
 		current_segment_, selected_sample_range_.first, selected_sample_range_.second);
 
-	if (annotations.empty())
-		return;
-
-	export_annotations(annotations);
+	export_annotations(file_name, annotations);
 }
 
 void DecodeTrace::on_export_all_rows_from_here()
 {
+	bool has_annotations = false;
+	for (const Row* row : decode_signal_->get_rows())
+		if (decode_signal_->get_annotation_count(row, current_segment_) > 0)
+			has_annotations = true;
+
+	if (!has_annotations)
+		return;
+
+	// See on_export_row_from_here()
+	const QString file_name = get_export_file_name();
+	if (file_name.isEmpty())
+		return;
+
+	decode_signal_->load_annotations_blocking(current_segment_,
+		selected_sample_range_.first, selected_sample_range_.second);
+
 	deque<const Annotation*> annotations;
 
 	decode_signal_->get_annotation_subset(annotations, current_segment_,
 			selected_sample_range_.first, selected_sample_range_.second);
 
-	if (!annotations.empty())
-		export_annotations(annotations);
+	export_annotations(file_name, annotations);
 }
 
 void DecodeTrace::on_animation_timer()

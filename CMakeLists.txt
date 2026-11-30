@@ -151,6 +151,21 @@ if(NOT LIBSRCXX_FOUND OR NOT LIBSRCXX_VERSION)
 endif()
 pkg_check_modules(PKGDEPS REQUIRED ${PKGDEPS})
 
+if(ENABLE_DECODE)
+	# Concurrent decoder sessions must hold the Python GIL while being
+	# created/destroyed, so link against the Python library that
+	# libsigrokdecode uses.
+	execute_process(
+		COMMAND ${PKG_CONFIG_EXECUTABLE} --print-requires-private libsigrokdecode
+		OUTPUT_VARIABLE SRD_REQUIRES_PRIVATE
+		OUTPUT_STRIP_TRAILING_WHITESPACE)
+	string(REGEX MATCH "python[^ \t\r\n<>=]*" SRD_PYTHON_MODULE "${SRD_REQUIRES_PRIVATE}")
+	if(NOT SRD_PYTHON_MODULE)
+		set(SRD_PYTHON_MODULE python3-embed)
+	endif()
+	pkg_check_modules(SRD_PYTHON REQUIRED ${SRD_PYTHON_MODULE})
+endif()
+
 set(CMAKE_AUTOMOC TRUE)
 
 # Check for Qt5, and check for Qt6 if Qt5 is not found.
@@ -629,6 +644,10 @@ if(STATIC_PKGDEPS_LIBS)
 else()
 	link_directories(${PKGDEPS_LIBRARY_DIRS})
 	list(APPEND PULSEVIEW_LINK_LIBS ${PKGDEPS_LIBRARIES})
+	if(ENABLE_DECODE)
+		link_directories(${SRD_PYTHON_LIBRARY_DIRS})
+		list(APPEND PULSEVIEW_LINK_LIBS ${SRD_PYTHON_LIBRARIES})
+	endif()
 endif()
 
 if(WIN32)

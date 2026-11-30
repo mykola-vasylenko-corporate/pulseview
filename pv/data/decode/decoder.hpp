@@ -131,7 +131,13 @@ public:
 
 	bool have_required_channels() const;
 
-	srd_decoder_inst* create_decoder_inst(srd_session *session);
+	/**
+	 * Creates a decoder instance in the given session. Only the primary
+	 * instance is tracked by this object (e.g. for applying option changes),
+	 * secondary instances (used for on-demand re-decoding) are owned and
+	 * destroyed by their session.
+	 */
+	srd_decoder_inst* create_decoder_inst(srd_session *session, bool primary = true);
 	void invalidate_decoder_inst();
 
 	vector<Row*> get_rows();
