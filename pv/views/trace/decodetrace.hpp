@@ -41,6 +41,7 @@
 #include <pv/data/decode/decoder.hpp>
 #include <pv/data/decode/annotation.hpp>
 #include <pv/data/decode/row.hpp>
+#include <pv/data/decodesignal.hpp>
 #include <pv/data/signalbase.hpp>
 
 #define DECODETRACE_SHOW_RENDER_TIME 0
@@ -197,6 +198,9 @@ private:
 	void draw_annotation(const Annotation* a, QPainter &p,
 		const ViewItemPaintParams &pp, int y, const DecodeTraceRow& row) const;
 
+	void draw_annotation_summaries(const vector<data::AnnotationSummary>& summaries,
+		QPainter &p, int y, const DecodeTraceRow& row) const;
+
 	void draw_annotation_block(qreal start, qreal end, uint32_t ann_class,
 		bool use_ann_format, QPainter &p, int y, const DecodeTraceRow& row) const;
 
@@ -236,7 +240,9 @@ private:
 	QComboBox* create_channel_selector_init_state(QWidget *parent,
 		const data::decode::DecodeChannel *ch);
 
-	void export_annotations(deque<const Annotation*>& annotations) const;
+	QString get_export_file_name() const;
+	void export_annotations(const QString& file_name,
+		deque<const Annotation*>& annotations) const;
 
 	void initialize_row_widgets(DecodeTraceRow* r, unsigned int row_id);
 	void update_rows();

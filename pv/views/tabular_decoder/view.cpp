@@ -265,6 +265,8 @@ View::View(Session &session, bool is_main_view, QMainWindow *parent) :
 View::~View()
 {
 	session_.metadata_obj_manager()->remove_observer(this);
+
+	model_->release_signal();
 }
 
 ViewType View::get_type() const
@@ -281,6 +283,9 @@ void View::reset_view_state()
 
 void View::clear_decode_signals()
 {
+	// Detach the model while the signals still exist
+	model_->set_signal_and_segment(nullptr, 0);
+
 	ViewBase::clear_decode_signals();
 
 	reset_data();

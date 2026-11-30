@@ -96,6 +96,7 @@ set(pulseview_TEST_SOURCES
 	${PROJECT_SOURCE_DIR}/pv/widgets/timestampspinbox.cpp
 	${PROJECT_SOURCE_DIR}/pv/widgets/wellarray.cpp
 	data/analogsegment.cpp
+	data/blockintervalindex.cpp
 	data/logicsegment.cpp
 	data/segment.cpp
 	view/ruler.cpp

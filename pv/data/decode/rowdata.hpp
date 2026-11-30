@@ -53,7 +53,7 @@ class Row;
 class RowData
 {
 public:
-	RowData(Row* row);
+	RowData(const Row* row);
 
 	const Row* row() const;
 
@@ -76,7 +76,7 @@ public:
 private:
 	deque<Annotation> annotations_;
 	unordered_map<QString, vector<QString> > ann_texts_;  // unordered_map since pointers must not change
-	Row* row_;
+	const Row* row_;
 	uint64_t prev_ann_start_sample_;
 };
 
